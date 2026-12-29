@@ -25,10 +25,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/wix/react-native-calendars"
-  },
-  "publishConfig": {
-    "registry": "https://registry.npmjs.org/"
+    "url": "git+https://github.com/unify-apps/react-native-calendars.git"
   },
   "files": [
     "src",
