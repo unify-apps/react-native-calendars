@@ -1,0 +1,198 @@
+name: Publish NPM Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_type:
+        description: 'Version bump type'
+        required: true
+        type: choice
+        options:
+          - prerelease
+          - release
+
+permissions: {}
+
+env:
+  PACKAGE: '@unifyapps/react-native-calendars'
+
+# Repo code never runs in the job that can publish to npm, so packing is a separate job.
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      new_version: ${{ steps.version-bump.outputs.new_version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+
+      - name: Validate branch restrictions
+        env:
+          REF: ${{ github.ref }}
+          VERSION_TYPE: ${{ inputs.version_type }}
+        run: |
+          # master only takes changes through a PR, so an alpha run there could not save its version bump.
+          if [ "$VERSION_TYPE" = "prerelease" ] && { [ "$REF" = "refs/heads/master" ] || [ "${REF#refs/heads/}" = "$REF" ]; }; then
+            echo "Error: run a prerelease from a branch other than master"
+            echo "Current ref: $REF"
+            exit 1
+          fi
+
+          # Check the full ref, because a tag can also be named master.
+          if [ "$VERSION_TYPE" != "prerelease" ] && [ "$REF" != "refs/heads/master" ]; then
+            echo "Error: a release can only be run from master branch"
+            echo "Current ref: $REF"
+            exit 1
+          fi
+
+      - name: Bump version
+        id: version-bump
+        env:
+          BRANCH: ${{ github.ref_name }}
+          VERSION_TYPE: ${{ inputs.version_type }}
+        run: |
+          # Our versions are the upstream version plus our own counter, such as 1.22.0-ua.14.
+          # A release raises the counter: 1.22.0-ua.15. An alpha adds the branch: 1.22.0-ua.14.my-branch.0.
+          CURRENT=$(node -p "require('./package.json').version")
+          BASE=$(echo "$CURRENT" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+-ua\.[0-9]+') || {
+            echo "Error: version $CURRENT must look like 1.22.0-ua.14"
+            exit 1
+          }
+
+          if [ "$VERSION_TYPE" = "prerelease" ]; then
+            # sanitize branch name for prerelease identifier
+            PREID=$(echo "$BRANCH" | sed 's/[^a-zA-Z0-9-]/-/g' | sed 's/--*/-/g' | sed 's/^-\|-$//g' | tr '[:upper:]' '[:lower:]')
+            PREFIX="$BASE.${PREID:-prerelease}"
+            case "$CURRENT" in
+              "$PREFIX".*) npm version prerelease --no-git-tag-version ;;
+              *) npm version "$PREFIX.0" --no-git-tag-version ;;
+            esac
+          else
+            npm version "${BASE%.*}.$((${BASE##*.} + 1))" --no-git-tag-version
+          fi
+
+          NEW_VERSION=$(node -p "require('./package.json').version")
+          echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+          echo "New version: $NEW_VERSION"
+
+      - name: Pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/package"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
+          cp package.json "$RUNNER_TEMP/package/package.json"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+          if-no-files-found: error
+
+  # This job can publish to npm, so never check out or run repo code in it.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 'lts/*'
+
+      # Unpack into its own folder, so npm never reads a config file such as .npmrc from it.
+      - uses: actions/download-artifact@v7
+        with:
+          name: package
+          path: package
+
+      # Any branch can stage an alpha, so catch a wrong package before a maintainer sees it.
+      # pacote is the library npm uses to read packages, so this sees what npm will publish.
+      - name: Check the alpha
+        if: inputs.version_type == 'prerelease'
+        run: |
+          TARBALL="$(ls -d ./package/*.tgz)"
+          NPM_ROOT="$(npm root -g)"
+          export TARBALL NPM_ROOT
+          node -e '
+            const pacote = require(`${process.env.NPM_ROOT}/npm/node_modules/pacote`);
+            pacote.manifest(`file:${process.env.TARBALL}`, { fullMetadata: true, fullReadJson: true }).then(manifest => {
+              const problems = [];
+              if (manifest.name !== process.env.PACKAGE) problems.push(`name is ${manifest.name}`);
+              // 1.22.0-ua.15 is a release, so an alpha must also have the branch part.
+              if (!/^\d+\.\d+\.\d+-ua\.\d+\.[0-9A-Za-z-]+\.\d+$/.test(manifest.version)) problems.push(`version ${manifest.version} is not an alpha`);
+              // access can make a whole package public, so allow only what it already is.
+              const access = manifest.publishConfig?.access;
+              if (![undefined, "restricted"].includes(access)) problems.push(`publishConfig.access is ${access}`);
+              // Other publishConfig keys can change where or how npm publishes.
+              const extraKeys = Object.keys(manifest.publishConfig ?? {}).filter(key => key !== "access");
+              if (extraKeys.length > 0) problems.push(`publishConfig sets ${extraKeys.join(", ")}`);
+              // npm uses this field instead of the --tag value.
+              if (manifest.tag !== undefined) problems.push(`tag is ${manifest.tag}`);
+              if (problems.length > 0) {
+                console.error(`Refusing to publish: ${problems.join(", ")}`);
+                process.exit(1);
+              }
+            });
+          '
+
+      # Alphas and releases both go live only after a maintainer approves them on npmjs.com with 2FA.
+      - name: Stage the package
+        env:
+          # npm treats every -ua version as a prerelease, so a release needs the latest tag spelled out.
+          NPM_TAG: ${{ inputs.version_type == 'prerelease' && 'alpha' || 'latest' }}
+        run: npm stage publish "$(ls -d ./package/*.tgz)" --tag "$NPM_TAG" --ignore-scripts
+
+  release:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - name: Apply the version bump
+        run: cp "$RUNNER_TEMP/package/package.json" package.json
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      # master's ruleset rejects direct pushes, so a release bump lands on its own branch and
+      # reaches master through a PR; a prerelease still commits to the branch it ran from.
+      # --atomic pushes the commit and the tag together, so a failed push leaves neither behind.
+      - name: Commit and push the version bump
+        env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
+          VERSION_TYPE: ${{ inputs.version_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG_NAME="$PACKAGE@$NEW_VERSION"
+          echo "$TAG_NAME is staged on npm and waits for a maintainer to approve it on npmjs.com." >> "$GITHUB_STEP_SUMMARY"
+          git add package.json
+          git commit -m "chore: bump $PACKAGE version to $NEW_VERSION"
+
+          # GitHub times out and rejects a new tag when the branch's workflow files are behind master.
+          # So only releases get a tag, because they run from master.
+          if [ "$VERSION_TYPE" = "prerelease" ]; then
+            git push origin "HEAD:refs/heads/$REF_NAME"
+          else
+            RELEASE_BRANCH="chore/release-${PACKAGE#@unifyapps/}-$NEW_VERSION"
+            git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
+            git push --atomic origin "HEAD:refs/heads/$RELEASE_BRANCH" "refs/tags/$TAG_NAME"
+
+            {
+              echo
+              echo "[Open the version bump PR]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$REF_NAME...$RELEASE_BRANCH?expand=1) and merge it after the approval. Until then $REF_NAME is behind npm, and the next release picks a version npm already has. If the maintainer rejects it, delete the $RELEASE_BRANCH branch and the $TAG_NAME tag instead."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
